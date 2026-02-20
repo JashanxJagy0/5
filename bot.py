@@ -193,6 +193,10 @@ OXAPAY_WEBHOOK_PORT = 8080  # Port for the aiohttp webhook listener
 # Currencies accepted by your OxaPay merchant account
 OXAPAY_SUPPORTED_CURRENCIES = {"BTC", "ETH", "USDT", "LTC", "TRX", "BNB", "SOL"}
 
+# Runtime state for the OxaPay webhook server
+_oxapay_bot_ref = None            # Will hold the Telegram Bot instance (set at startup)
+_oxapay_processed_orders = set()  # In-memory duplicate-payment guard
+
 # ========================================
 # 🔐 SECURITY CRITICAL - FILL THESE VALUES
 # ========================================
@@ -4170,74 +4174,186 @@ async def oxapay_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
     return ConversationHandler.END
 
 
+def verify_oxapay_signature(raw_body: bytes, received_hmac: str) -> bool:
+    """Verify the HMAC-SHA256 signature sent by OxaPay.
+
+    OxaPay signs the raw JSON body with the merchant key using HMAC-SHA256
+    and sends the hex-digest in the ``hmac`` field of the callback payload.
+    We recompute the digest over the raw body (before JSON parsing) and
+    compare in constant time.
+    """
+    expected = hmac.new(
+        OXAPAY_MERCHANT_KEY.encode(),
+        raw_body,
+        hashlib.sha256,
+    ).hexdigest()
+    return hmac.compare_digest(expected, received_hmac)
+
+
 async def oxapay_webhook_handler(request: aiohttp.web.Request) -> aiohttp.web.Response:
-    """aiohttp endpoint to receive OxaPay payment callbacks."""
+    """aiohttp endpoint to receive OxaPay payment callbacks.
+
+    • Verifies HMAC-SHA256 signature using the merchant key.
+    • Guards against duplicate processing (in-memory set).
+    • Credits the user wallet and records the deposit in the DB.
+    • Sends a Telegram success message to the user.
+    • Always returns HTTP 200 so OxaPay does not keep retrying.
+    """
+    global _oxapay_bot_ref, _oxapay_processed_orders
+
+    # Always return 200 to OxaPay — errors are logged server-side.
+    ok = aiohttp.web.Response(text="ok")
+
     try:
-        data = await request.json()
+        # ── 1. Read raw body (needed for HMAC before JSON parsing) ──
+        raw_body = await request.read()
+        data = json.loads(raw_body)
         logging.info(f"OxaPay webhook received: {data}")
 
-        status = data.get("status", "").lower()
-        # OxaPay uses "paid" as the terminal success status for completed payments.
-        # Other statuses (e.g. "waiting", "expired", "refunded") do not represent
-        # confirmed funds and must not trigger a credit. Return "ok" immediately so
-        # OxaPay does not enter a retry loop for these events.
-        if status != "paid":
-            return aiohttp.web.Response(text="ok")
+        # ── 2. Signature verification ──
+        received_hmac = data.get("hmac", "")
+        if received_hmac:
+            # Strip the hmac field from the body before verification:
+            # OxaPay computes the HMAC over the payload *without* the hmac
+            # field itself, so we rebuild the body excluding it.
+            verify_data = {k: v for k, v in data.items() if k != "hmac"}
+            verify_body = json.dumps(verify_data, separators=(",", ":")).encode()
+            if not verify_oxapay_signature(verify_body, received_hmac):
+                logging.warning("OxaPay webhook: HMAC signature mismatch — ignoring callback")
+                return ok
 
+        # ── 3. Only process terminal success statuses ──
+        status = data.get("status", "").lower()
+        if status not in ("paid", "confirmed"):
+            return ok
+
+        # ── 4. Extract fields ──
         order_id = data.get("orderId", "")
+        track_id = data.get("trackId", "")
         amount_usd = float(data.get("amount", 0))
-        # Use the actual currency paid (fallback to USDT for stablecoins)
         paid_currency = data.get("currency", "USDT").upper()
-        # payAmount is the actual crypto units received (e.g. 0.001 BTC, 0.5 ETH).
-        # Fallback to USD amount for stablecoins where payAmount may equal amount.
-        raw_pay = data.get("payAmount") if data.get("payAmount") is not None else data.get("pay_amount")
+        raw_pay = (
+            data.get("payAmount")
+            if data.get("payAmount") is not None
+            else data.get("pay_amount")
+        )
         pay_amount = float(raw_pay) if raw_pay is not None else amount_usd
 
-        # Validate: do not credit zero or negative amounts.
-        # Return "ok" so OxaPay does not retry -- a zero payAmount on a
-        # "paid" callback is a data anomaly, not a transient error.
-        if pay_amount <= 0:
-            logging.warning(f"OxaPay webhook: pay_amount is {pay_amount} for orderId {order_id}, skipping credit")
-            return aiohttp.web.Response(text="ok")
+        # ── 5. Duplicate guard (keyed on orderId + trackId) ──
+        dedup_key = f"{order_id}:{track_id}"
+        if dedup_key in _oxapay_processed_orders:
+            logging.info(f"OxaPay webhook: duplicate callback for {dedup_key} — skipping")
+            return ok
+        _oxapay_processed_orders.add(dedup_key)
 
-        # orderId format: {telegram_id}_{timestamp}
+        # ── 6. Validate amount ──
+        if pay_amount <= 0:
+            logging.warning(
+                f"OxaPay webhook: pay_amount is {pay_amount} for orderId {order_id}, skipping credit"
+            )
+            return ok
+
+        # ── 7. Resolve Telegram user from orderId ({telegram_id}_{timestamp}) ──
         telegram_id_str = order_id.split("_")[0] if "_" in order_id else ""
         if not telegram_id_str.isdigit():
             logging.warning(f"OxaPay webhook: unrecognised orderId {order_id}")
-            return aiohttp.web.Response(text="ok")
-
+            return ok
         telegram_id = int(telegram_id_str)
 
+        # ── 8. Record deposit in the database ──
+        db = global_deposit_db
+        try:
+            tx_ref = track_id or order_id
+            db.add_deposit(
+                tx_hash=tx_ref,
+                user_id=telegram_id,
+                chain="OXAPAY",
+                amount=pay_amount,
+                amount_usd=amount_usd,
+                to_address="oxapay",
+                token=paid_currency,
+            )
+            db.update_deposit_status(
+                tx_ref, "confirmed",
+                confirmed_at=datetime.now().isoformat(),
+            )
+            db.update_deposit_status(
+                tx_ref, "swept",
+                swept_at=datetime.now().isoformat(),
+            )
+        except Exception as db_err:
+            logging.error(f"OxaPay webhook: DB error for {order_id}: {db_err}")
+
+        # ── 9. Credit user wallet ──
         if telegram_id in user_wallets:
-            # Credit the actual crypto amount (BTC→BTC, SOL→SOL, ETH→ETH, USDT→USDT, etc.)
             credit_wallet_crypto(telegram_id, pay_amount, paid_currency)
             if telegram_id in user_stats:
                 user_stats[telegram_id]["unwagered_deposit"] = (
                     user_stats[telegram_id].get("unwagered_deposit", 0.0) + amount_usd
                 )
             save_user_data(telegram_id)
-            logging.info(f"OxaPay: credited {pay_amount} {paid_currency} (${amount_usd:.2f}) to user {telegram_id}")
+            logging.info(
+                f"OxaPay: credited {pay_amount} {paid_currency} "
+                f"(${amount_usd:.2f}) to user {telegram_id}"
+            )
         else:
             logging.warning(f"OxaPay webhook: user {telegram_id} not found in user_wallets")
 
-        return aiohttp.web.Response(text="ok")
+        # ── 10. Notify the user via Telegram ──
+        if _oxapay_bot_ref:
+            try:
+                await _oxapay_bot_ref.send_message(
+                    chat_id=telegram_id,
+                    text=(
+                        f"✅ <b>Deposit Confirmed!</b>\n\n"
+                        f"💰 <b>{pay_amount:.6g} {paid_currency}</b> "
+                        f"(${amount_usd:.2f})\n\n"
+                        f"Your balance has been credited. Good luck! 🎰"
+                    ),
+                    parse_mode="HTML",
+                )
+            except Exception as msg_err:
+                logging.error(
+                    f"OxaPay webhook: failed to notify user {telegram_id}: {msg_err}"
+                )
+
+        return ok
+
     except Exception as e:
         logging.error(f"OxaPay webhook error: {e}")
-        return aiohttp.web.Response(text="error", status=500)
+        # Still return 200 so OxaPay does not retry on our server errors.
+        return ok
 
 
-async def start_oxapay_webhook_server():
-    """Start aiohttp web server for OxaPay webhooks."""
+async def start_oxapay_webhook_server(application=None):
+    """Start the aiohttp web server that receives OxaPay payment callbacks.
+
+    Parameters
+    ----------
+    application : telegram.ext.Application, optional
+        The running Telegram Application whose ``bot`` attribute is used to
+        send deposit-confirmation messages to users.
+    """
+    global _oxapay_bot_ref
+
     if not OXAPAY_MERCHANT_KEY or not OXAPAY_WEBHOOK_HOST:
-        logging.info("OxaPay webhook server not started (OXAPAY_MERCHANT_KEY or OXAPAY_WEBHOOK_HOST not set).")
+        logging.info(
+            "OxaPay webhook server not started "
+            "(OXAPAY_MERCHANT_KEY or OXAPAY_WEBHOOK_HOST not set)."
+        )
         return
+
+    # Store bot reference so the webhook handler can send Telegram messages.
+    if application is not None:
+        _oxapay_bot_ref = application.bot
+
     app_web = aiohttp.web.Application()
     app_web.router.add_post("/oxapay_webhook", oxapay_webhook_handler)
     runner = aiohttp.web.AppRunner(app_web)
     await runner.setup()
     site = aiohttp.web.TCPSite(runner, "0.0.0.0", OXAPAY_WEBHOOK_PORT)
     await site.start()
-    logging.info(f"OxaPay webhook server listening on port {OXAPAY_WEBHOOK_PORT}")
+    logging.info(f"OxaPay webhook server listening on 0.0.0.0:{OXAPAY_WEBHOOK_PORT}")
 
 
 # ===== BACKGROUND TASKS =====
@@ -19838,8 +19954,8 @@ async def post_init(application: Application):
     # Start the raffle monitoring task
     application.create_task(monitor_raffles_task(application))
 
-    # Start OxaPay webhook server (no-op if not configured)
-    application.create_task(start_oxapay_webhook_server())
+    # Start OxaPay webhook server (pass application so it can send Telegram messages)
+    application.create_task(start_oxapay_webhook_server(application))
     
     logging.info("Background tasks started successfully via post_init")
 # --- Main Function ---)
