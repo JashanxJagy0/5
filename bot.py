@@ -4239,8 +4239,8 @@ async def oxapay_webhook_handler(request: aiohttp.web.Request) -> aiohttp.web.Re
         )
         pay_amount = float(raw_pay) if raw_pay is not None else amount_usd
 
-        # ── 5. Duplicate guard (keyed on orderId + trackId) ──
-        dedup_key = f"{order_id}:{track_id}"
+        # ── 5. Duplicate guard (keyed on orderId which we control) ──
+        dedup_key = order_id
         if dedup_key in _oxapay_processed_orders:
             logging.info(f"OxaPay webhook: duplicate callback for {dedup_key} — skipping")
             return ok
@@ -4261,9 +4261,11 @@ async def oxapay_webhook_handler(request: aiohttp.web.Request) -> aiohttp.web.Re
         telegram_id = int(telegram_id_str)
 
         # ── 8. Record deposit in the database ──
+        # OxaPay deposits land directly in the merchant account — no on-chain
+        # sweep is necessary — so we move the status straight to 'swept'.
         db = global_deposit_db
         try:
-            tx_ref = track_id or order_id
+            tx_ref = order_id
             db.add_deposit(
                 tx_hash=tx_ref,
                 user_id=telegram_id,
@@ -4306,7 +4308,7 @@ async def oxapay_webhook_handler(request: aiohttp.web.Request) -> aiohttp.web.Re
                     chat_id=telegram_id,
                     text=(
                         f"✅ <b>Deposit Confirmed!</b>\n\n"
-                        f"💰 <b>{pay_amount:.6g} {paid_currency}</b> "
+                        f"💰 <b>{pay_amount:.8f} {paid_currency}</b> "
                         f"(${amount_usd:.2f})\n\n"
                         f"Your balance has been credited. Good luck! 🎰"
                     ),
